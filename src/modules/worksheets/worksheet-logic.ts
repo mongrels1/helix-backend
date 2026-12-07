@@ -135,20 +135,61 @@ function tidyPdfChoice(s: string): string {
     .trim();
 }
 
-const pdfFlat = (t: string | undefined) => (t ?? '').replace(/\r?\n/g, '   ').replace(/ /g, ' ');
-const CHOICE_END = /(?=\s{2,}\d{1,2}\s{2,}\S|\s{2,}(?:[A-Z][a-z]+\s{2,})?(?:[A-Z]\s{1,3}){2,}[A-Z]|\s{2,}Adapted\b|\s{2,}[A-Z][a-z]+(?: [a-z]+){0,3}:|\s*$)/.source;
-const CHOICES_RE = new RegExp(`^\\s{2,}A\\s{2,}(.+?)\\s{2,}B\\s{2,}(.+?)\\s{2,}C\\s{2,}(.+?)\\s{2,}D\\s{2,}(.+?)${CHOICE_END}`);
+/** One line of text. pdf.js text has a line break only between pages, kept as \f so a choice never runs on into the next page. */
+const pdfFlat = (t: string | undefined) => (t ?? '').replace(/\r?\n/g, '  \f  ').replace(/ /g, ' ');
+/** After a question number or a choice letter: a wide gap ("6   Scale", "A   8") or a mark ("6. Scale", "A. 8", "A) 8"). */
+const CHOICE_END = /(?=\s*\f|\s{2,}\d{1,2}(?:\s{2,}|[.)]\s+)\S|\s{2,}(?:[A-Z][a-z]+\s{2,})?(?:[A-Z]\s{1,3}){2,}[A-Z]|\s{2,}Adapted\b|\s{2,}[A-Z][a-z]+(?: [a-z]+){0,3}:|\s*$)/.source;
+const CHOICE_STYLES = [
+  // A   8   B   30   C   7   D   175
+  { start: /\s{2,}A\s{2,}/g, re: new RegExp(`^\\s{2,}A\\s{2,}(.+?)\\s{2,}B\\s{2,}(.+?)\\s{2,}C\\s{2,}(.+?)\\s{2,}D\\s{2,}(.+?)${CHOICE_END}`, 's') },
+  // A. 8  B. 30  C. 7  D. 175   ·   A) 8 …   ·   (A) 8 …
+  { start: /\s\(?A[.)]\s/g, re: new RegExp(`^\\s\\(?A[.)]\\s+(.+?)\\s+\\(?B[.)]\\s+(.+?)\\s+\\(?C[.)]\\s+(.+?)\\s+\\(?D[.)]\\s+(.+?)${CHOICE_END}`, 's') },
+];
+
+/** Number-line tick labels printed after a choice ("x < 3   1   2   3   4   5") are part of the drawing, not the choice. */
+function dropTickLabels(s: string): string {
+  const m = s.match(/^(.*?\S)\s{2,}([-−]?\d+(?:\s{2,}[-−]?\d+){3,})\s*$/s);
+  if (!m) return s;
+  const n = m[2].split(/\s+/).map((x) => Number(x.replace('−', '-')));
+  const step = n[1] - n[0];
+  return step > 0 && n.every((v, i) => i === 0 || v - n[i - 1] === step) ? m[1] : s;
+}
+
+/** The first full set of four lettered choices in `seg` that starts within `within` characters, or null. */
+function readChoices(seg: string, within: number): { at: number; choices: string[]; length: number } | null {
+  let best: { at: number; choices: string[]; length: number } | null = null;
+  for (const { start, re } of CHOICE_STYLES) {
+    for (const s of seg.matchAll(start)) {
+      const at = s.index ?? 0;
+      if (at > within || (best && at >= best.at)) break;
+      const m = seg.slice(at).match(re);
+      if (!m) continue;
+      const choices = m.slice(1, 5).map((c) => tidyPdfChoice(dropTickLabels(c)));
+      if (choices.some((c) => !c || c.length > 300)) continue;
+      best = { at, choices, length: m[0].length };
+      break;
+    }
+  }
+  return best;
+}
 
 /** In flattened PDF text, the question that starts at `at`: its stem and four lettered choices, or null. */
 function readQuestionAt(text: string, at: number): { stem: string; choices: string[]; end: number } | null {
   const seg = text.slice(at, at + 900);
-  const a = seg.search(/\s{2,}A\s{2,}/);
-  if (a < 0 || a > 400) return null;
-  const m = seg.slice(a).match(CHOICES_RE);
-  if (!m) return null;
-  const choices = m.slice(1, 5).map(tidyPdfChoice);
-  if (choices.some((c) => !c || c.length > 300)) return null;
-  return { stem: tidyPdfChoice(seg.slice(0, a)), choices, end: at + a + m[0].length };
+  const c = readChoices(seg, 400);
+  return c ? { stem: tidyPdfChoice(seg.slice(0, c.at)), choices: c.choices, end: at + c.at + c.length } : null;
+}
+
+/** How many full sets of choices are printed between two places in the text (stops counting past `limit`). */
+function choiceSetsBetween(text: string, from: number, to: number, limit: number): number {
+  let count = 0;
+  for (let pos = from; pos < to && count <= limit;) {
+    const c = readChoices(text.slice(pos, to), to - pos);
+    if (!c) break;
+    count++;
+    pos += c.at + c.length;
+  }
+  return count;
 }
 
 const stemWords = (s: string) => s.toLowerCase().replace(/^\s*\(?\d{1,2}\s*[.):]\s*/, '').replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(Boolean);
@@ -157,25 +198,32 @@ const stemWords = (s: string) => s.toLowerCase().replace(/^\s*\(?\d{1,2}\s*[.):]
  * Walk question numbers 1, 2, 3 … through the PDF text, in order. For each
  * number, prefer the spot whose words start like `stems[i]`; otherwise the
  * first spot after the previous question that has four lettered choices.
+ *
+ * 6 Dec: a loose "2" in a table or on a graph could pass for question 2 and
+ * bring another question's choices with it. A spot is refused when it skips
+ * more sets of choices than there are questions still unread. A blank the
+ * teacher can see is better than wrong choices.
  */
 function walkPdfQuestions(pdfText: string | undefined, count: number, stems: string[] = []): ({ stem: string; choices: string[] } | null)[] {
   const text = pdfFlat(pdfText);
   const found: ({ stem: string; choices: string[] } | null)[] = [];
   let cursor = 0;
+  let unread = 0;
   for (let i = 0; i < count; i++) {
     if (!text.trim()) { found.push(null); continue; }
     const want = stemWords(stems[i] ?? '').slice(0, 2).join(' ');
-    const re = new RegExp(`(?:^|\\s{2,})${i + 1}\\s{2,}(?=\\S)`, 'g');
+    const re = new RegExp(`(?:^|\\s{2,})${i + 1}(?:\\s{2,}|[.)]\\s+)(?=\\S)`, 'g');
     re.lastIndex = cursor;
     let best: { stem: string; choices: string[]; end: number } | null = null;
     for (let m = re.exec(text); m; m = re.exec(text)) {
       const at = m.index + m[0].length;
       const q = readQuestionAt(text, at);
       if (!q) continue;
+      if (choiceSetsBetween(text, cursor, at, unread) > unread) break; // later spots skip even more
       if (want && stemWords(q.stem).join(' ').startsWith(want)) { best = q; break; }
       if (!best) best = q;
     }
-    if (best) cursor = best.end;
+    if (best) { cursor = best.end; unread = 0; } else unread++;
     found.push(best);
   }
   return found;
