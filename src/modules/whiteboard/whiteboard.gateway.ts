@@ -10,7 +10,8 @@ import {
   WebSocketServer,
 } from '@nestjs/websockets';
 import { Namespace, Socket } from 'socket.io';
-import { BOARD_KIND, OpError, RateLimiter, canWrite, inkFor, sanitizeInk } from './whiteboard.logic';
+import { BOARD_KIND, OpError, RateLimiter, TUTOR_COLOR, canWrite, inkFor, sanitizeInk } from './whiteboard.logic';
+import { SCREEN_LIMITS, ScreenStore, sanitizeKey, sanitizePage, sanitizeScreenStroke } from './whiteboard.screens';
 import { WhiteboardService } from './whiteboard.service';
 
 /** Same allowlist idea as main.ts, kept local so a socket can't be opened from any site. */
@@ -32,6 +33,8 @@ interface SocketData {
   ops?: RateLimiter;
   cursors?: RateLimiter;
   ink?: RateLimiter;
+  /** Student screen pictures (one every second or so). */
+  pages?: RateLimiter;
   expiry?: NodeJS.Timeout;
   /** Resolves once the connection's user has been checked against the database. */
   ready?: Promise<void>;
@@ -51,6 +54,19 @@ const IDLE_CHECK_MS = Math.min(15 * 1000, IDLE_CLOSE_MS / 10);
 const sRoom = (sid: string) => `s:${sid}`;
 const tRoom = (sid: string) => `t:${sid}`;
 const bRoom = (bid: string) => `b:${bid}`;
+/** One person's sockets in one session (a student's screen marks reach only them and the tutor). */
+const uRoom = (sid: string, uid: string) => `u:${sid}:${uid}`;
+
+interface ScreenMsg {
+  type?: string;
+  /** Tutor only: whose screen. */
+  to?: string;
+  key?: string;
+  page?: unknown;
+  strokes?: unknown;
+  stroke?: { color?: unknown } & Record<string, unknown>;
+  ids?: unknown;
+}
 
 /**
  * Live whiteboard socket. Namespace /whiteboard, separate from the existing
@@ -82,6 +98,9 @@ export class WhiteboardGateway
     private readonly service: WhiteboardService,
     private readonly jwt: JwtService,
   ) {}
+
+  /** Students' screen marks, in memory only for the life of the session. */
+  readonly screens = new ScreenStore();
 
   private sweepTimer: NodeJS.Timeout | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
@@ -181,6 +200,7 @@ export class WhiteboardGateway
       data.ops = new RateLimiter(60, 300);
       data.cursors = new RateLimiter(25, 50);
       data.ink = new RateLimiter(30, 60);
+      data.pages = new RateLimiter(1, 4);
       if (payload.exp) {
         // Access tokens are short-lived: when it lapses, drop the socket. The client
         // reconnects with a fresh token and rejoins without losing anything.
@@ -200,6 +220,7 @@ export class WhiteboardGateway
     if (!sessionId) return;
     const remaining = (await this.server.in(sRoom(sessionId)).fetchSockets()).length;
     if (remaining === 0) {
+      this.screens.drop(sessionId);
       await this.service.release(sessionId, () => this.isEmpty(sessionId));
       return;
     }
@@ -222,6 +243,7 @@ export class WhiteboardGateway
       data.sessionId = s.id;
       await client.join(sRoom(s.id));
       if (s.state.tutorId === data.userId) await client.join(tRoom(s.id));
+      await client.join(uRoom(s.id, data.userId));
       const boards = this.service.boardsFor(s, data.userId);
       for (const b of boards) await client.join(bRoom(b.id));
       const result = { me: data.userId, session: this.service.sessionView(s, data.userId), boards, online: [] as string[] };
@@ -306,6 +328,106 @@ export class WhiteboardGateway
     client.volatile.to(bRoom(body.boardId)).emit('wb:ink', { boardId: body.boardId, by: data.userId, stroke: { ...ink, color } });
   }
 
+  /**
+   * Screen marks. A student sends their current page (a picture of it plus their own
+   * marks) and each mark they make; the tutor sees them live and can write back in
+   * green on that page. Relayed and held in memory only, never saved.
+   */
+  @SubscribeMessage('wb:screen')
+  async screen(@ConnectedSocket() client: Socket, @MessageBody() body: ScreenMsg) {
+    const data = client.data as SocketData;
+    await data.ready;
+    try {
+      const s = await this.liveFor(data);
+      const uid = data.userId as string;
+      const fromTutor = s.state.tutorId === uid;
+      const studentId = fromTutor ? body?.to : uid;
+      const student = s.participants.find((p) => p.userId === studentId && p.role === 'STUDENT');
+      if (typeof studentId !== 'string' || !student) throw new OpError('not in this session');
+      const type = String(body?.type ?? '');
+      const relay = (msg: Record<string, unknown>, volatile = false) => {
+        const rooms = fromTutor ? [tRoom(s.id), uRoom(s.id, studentId)] : [tRoom(s.id)];
+        (volatile ? client.volatile : client).to(rooms).emit('wb:screen', { from: studentId, by: uid, ...msg });
+      };
+      // Tutor ink is always the tutor's green; a student may use their own color or the palette.
+      const colorFor = (requested: unknown) =>
+        fromTutor ? TUTOR_COLOR : inkFor(typeof requested === 'string' ? requested : student.color, student.color, BOARD_KIND.PRIVATE);
+      const inkColor = () => colorFor(body?.stroke?.color);
+
+      if (type === 'page') {
+        if (fromTutor) throw new OpError('student only');
+        if (!data.pages?.take()) return { ok: true, data: { skipped: true } };
+        const page = sanitizePage(body.page);
+        const own = Array.isArray(body.strokes)
+          ? body.strokes.slice(-SCREEN_LIMITS.maxStrokesPerPage).flatMap((x) => {
+              try {
+                return [sanitizeScreenStroke(x, uid, colorFor((x as { color?: unknown })?.color))];
+              } catch {
+                return [];
+              }
+            })
+          : [];
+        const tutorMarks = this.screens.setPage(s.id, uid, page, own);
+        const view = this.screens.views(s.id).find((v) => v.studentId === uid);
+        this.service.touch(s);
+        client.to(tRoom(s.id)).emit('wb:screen', { from: uid, by: uid, type: 'page', page: view?.page ?? page, strokes: view?.strokes ?? [] });
+        return { ok: true, data: { strokes: tutorMarks } };
+      }
+
+      const key = sanitizeKey(body?.key);
+      if (fromTutor && this.screens.currentKey(s.id, studentId) !== key) {
+        throw new OpError('The student has moved to another page.');
+      }
+      if (type === 'ink') {
+        if (!data.ink?.take()) return { ok: true };
+        const ink = sanitizeInk({ ...(body.stroke ?? {}), layer: 'q' });
+        relay({ type: 'ink', key, stroke: { ...ink, color: inkColor() } }, true);
+        return { ok: true };
+      }
+      if (!data.ops?.take()) throw new OpError('Slow down a little — too many changes at once.');
+      if (type === 'add') {
+        const stroke = sanitizeScreenStroke(body.stroke, uid, inkColor());
+        this.screens.add(s.id, studentId, key, stroke);
+        this.service.touch(s);
+        relay({ type: 'add', key, stroke });
+        return { ok: true };
+      }
+      if (type === 'remove') {
+        const ids = Array.isArray(body.ids) ? body.ids.filter((x): x is string => typeof x === 'string').slice(0, 500) : [];
+        const gone = this.screens.remove(s.id, studentId, key, uid, ids);
+        if (gone.length) relay({ type: 'remove', key, ids: gone });
+        return { ok: true };
+      }
+      if (type === 'clear') {
+        this.screens.clear(s.id, studentId, key, uid);
+        relay({ type: 'clear', key });
+        return { ok: true };
+      }
+      if (type === 'leave' && !fromTutor) {
+        this.screens.forgetStudent(s.id, uid);
+        relay({ type: 'leave' });
+        return { ok: true };
+      }
+      throw new OpError('bad request');
+    } catch (err) {
+      return { ok: false, error: message(err) };
+    }
+  }
+
+  /** Tutor: every student's current page and marks (when opening Student screens). */
+  @SubscribeMessage('wb:screens')
+  async screensFor(@ConnectedSocket() client: Socket) {
+    const data = client.data as SocketData;
+    await data.ready;
+    try {
+      const s = await this.liveFor(data);
+      if (s.state.tutorId !== data.userId) throw new OpError('tutor only');
+      return { ok: true, data: this.screens.views(s.id) };
+    } catch (err) {
+      return { ok: false, error: message(err) };
+    }
+  }
+
   @SubscribeMessage('wb:hand')
   async hand(@ConnectedSocket() client: Socket, @MessageBody() body: { up?: boolean }) {
     const data = client.data as SocketData;
@@ -375,6 +497,7 @@ export class WhiteboardGateway
 
   /** Called by the controller when the tutor ends the session over REST. */
   async sessionEnded(sessionId: string, session: unknown, reason: 'tutor' | 'inactive' | 'tutor-away' = 'tutor'): Promise<void> {
+    this.screens.drop(sessionId);
     const sockets = await this.server.in(sRoom(sessionId)).fetchSockets();
     for (const sock of sockets) {
       sock.emit('wb:ended', { ...(session as object), endedReason: reason });
