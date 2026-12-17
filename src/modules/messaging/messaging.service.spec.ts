@@ -26,6 +26,8 @@ describe('MessagingService', () => {
       addMessage: jest.fn(),
       getMessages: jest.fn(),
       isParticipant: jest.fn(),
+      hideThread: jest.fn(),
+      deleteThread: jest.fn(),
     } as unknown as jest.Mocked<MessagingRepository>;
     service = new MessagingService(repository);
   });
@@ -84,5 +86,33 @@ describe('MessagingService', () => {
     await expect(
       service.getMessages('thread-1', 'creator-1', 1, 50),
     ).resolves.toMatchObject({ meta: { total: 1 } });
+  });
+
+  describe('removeThread (16 Dec: Inbox delete)', () => {
+    it('a teacher deletes the conversation for everyone', async () => {
+      repository.isParticipant.mockResolvedValue(true);
+      await expect(service.removeThread('thread-1', { userId: 't1', role: 'TEACHER' as any })).resolves.toEqual({ removedFor: 'everyone' });
+      expect(repository.deleteThread).toHaveBeenCalledWith('thread-1');
+      expect(repository.hideThread).not.toHaveBeenCalled();
+    });
+
+    it("a student only removes it from their own inbox; the teacher's copy stays", async () => {
+      repository.isParticipant.mockResolvedValue(true);
+      await expect(service.removeThread('thread-1', { userId: 's1', role: 'STUDENT' as any })).resolves.toEqual({ removedFor: 'me' });
+      expect(repository.hideThread).toHaveBeenCalledWith('thread-1', 's1');
+      expect(repository.deleteThread).not.toHaveBeenCalled();
+    });
+
+    it('a parent also only hides it', async () => {
+      repository.isParticipant.mockResolvedValue(true);
+      await expect(service.removeThread('thread-1', { userId: 'p1', role: 'PARENT' as any })).resolves.toEqual({ removedFor: 'me' });
+      expect(repository.deleteThread).not.toHaveBeenCalled();
+    });
+
+    it('someone outside the conversation cannot delete or hide it', async () => {
+      repository.isParticipant.mockResolvedValue(false);
+      await expect(service.removeThread('thread-1', { userId: 'x', role: 'TEACHER' as any })).rejects.toBeInstanceOf(ForbiddenException);
+      expect(repository.deleteThread).not.toHaveBeenCalled();
+    });
   });
 });

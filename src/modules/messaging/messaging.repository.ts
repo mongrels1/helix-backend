@@ -36,7 +36,8 @@ export class MessagingRepository {
     page: number,
     limit: number,
   ): Promise<[Thread[], number]> {
-    const where = { participants: { some: { userId } } };
+    // A conversation this person removed from their inbox stays out until a new message arrives.
+    const where = { participants: { some: { userId, hiddenAt: null } } };
     const skip = (page - 1) * limit;
     const [threads, total] = await this.prisma.$transaction([
       this.prisma.thread.findMany({
@@ -82,9 +83,28 @@ export class MessagingRepository {
     senderId: string,
     content: string,
   ): Promise<Message> {
-    return this.prisma.message.create({
-      data: { threadId, senderId, content },
-    });
+    const [message] = await this.prisma.$transaction([
+      this.prisma.message.create({ data: { threadId, senderId, content } }),
+      // A new message brings the conversation back for anyone who had removed it.
+      this.prisma.threadParticipant.updateMany({ where: { threadId, hiddenAt: { not: null } }, data: { hiddenAt: null } }),
+      // Newest conversations first in the inbox.
+      this.prisma.thread.update({ where: { id: threadId }, data: { updatedAt: new Date() } }),
+    ]);
+    return message;
+  }
+
+  /** Remove a conversation from one person's inbox only. */
+  async hideThread(threadId: string, userId: string): Promise<void> {
+    await this.prisma.threadParticipant.updateMany({ where: { threadId, userId }, data: { hiddenAt: new Date() } });
+  }
+
+  /** Delete a conversation and all its messages for everyone in it. */
+  async deleteThread(threadId: string): Promise<void> {
+    await this.prisma.$transaction([
+      this.prisma.message.deleteMany({ where: { threadId } }),
+      this.prisma.threadParticipant.deleteMany({ where: { threadId } }),
+      this.prisma.thread.delete({ where: { id: threadId } }),
+    ]);
   }
 
   async getMessages(

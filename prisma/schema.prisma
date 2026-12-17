@@ -660,6 +660,8 @@ model ThreadParticipant {
   thread   Thread   @relation(fields: [threadId], references: [id])
   user     User     @relation("UserThreads", fields: [userId], references: [id])
   joinedAt DateTime @default(now())
+  /// Removed from this person's inbox (students, parents); cleared when a new message arrives.
+  hiddenAt DateTime?
 
   @@unique([threadId, userId])
 }

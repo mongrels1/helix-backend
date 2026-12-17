@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   DefaultValuePipe,
+  Delete,
   Get,
   Param,
   ParseIntPipe,
@@ -59,6 +60,15 @@ export class MessagingController {
       limit,
     );
     return { success: true, ...result };
+  }
+
+  @Delete('threads/:id')
+  async removeThread(
+    @Param('id') id: string,
+    @CurrentUser() currentUser: AuthenticatedUserWithRole,
+  ): Promise<{ success: true; data: { removedFor: 'everyone' | 'me' } }> {
+    const data = await this.messagingService.removeThread(id, currentUser);
+    return { success: true, data };
   }
 
   @Get('threads/:id/messages')

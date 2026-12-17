@@ -50,6 +50,16 @@ export class NotificationsController {
     return { success: true, data: notification };
   }
 
+  /** Clear read alerts (?only=read) or all of them. */
+  @Delete()
+  async removeMany(
+    @CurrentUser() currentUser: AuthenticatedUser,
+    @Query('only') only?: string,
+  ): Promise<{ success: true; data: { removed: number } }> {
+    const removed = await this.notificationsService.removeMany(currentUser.userId, only === 'read');
+    return { success: true, data: { removed } };
+  }
+
   @Delete(':id')
   async remove(
     @Param('id') id: string,

@@ -28,6 +28,8 @@ describe('NotificationsService', () => {
       markRead: jest.fn(),
       softDelete: jest.fn(),
       getUnreadCount: jest.fn(),
+      softDeleteForUser: jest.fn(),
+      softDeleteOldRead: jest.fn(),
       getPreferences: jest.fn(),
       updatePreferences: jest.fn(),
     } as unknown as jest.Mocked<NotificationsRepository>;
@@ -81,5 +83,20 @@ describe('NotificationsService', () => {
     await service.remove('notification-1', 'user-1');
 
     expect(repository.softDelete).toHaveBeenCalledWith('notification-1');
+  });
+
+  it('read alerts older than 30 days clean themselves up when the list is opened', async () => {
+    repository.findByUser.mockResolvedValue([[], 0]);
+    repository.getUnreadCount.mockResolvedValue(0);
+    await service.getMyNotifications('user-1');
+    expect(repository.softDeleteOldRead).toHaveBeenCalledWith('user-1', 30);
+  });
+
+  it('clears only read alerts, or all of them, for that person only', async () => {
+    repository.softDeleteForUser.mockResolvedValue(3);
+    await expect(service.removeMany('user-1', true)).resolves.toBe(3);
+    expect(repository.softDeleteForUser).toHaveBeenCalledWith('user-1', true);
+    await service.removeMany('user-1', false);
+    expect(repository.softDeleteForUser).toHaveBeenLastCalledWith('user-1', false);
   });
 });

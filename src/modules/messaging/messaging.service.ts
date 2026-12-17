@@ -69,6 +69,28 @@ export class MessagingService {
     return this.messagingRepository.addMessage(threadId, senderId, dto.content);
   }
 
+  /**
+   * Delete a conversation. Teachers and admins delete it for everyone; students and
+   * parents remove it from their own inbox only, so a teacher's record of a
+   * conversation with a student is never erased by the student (John, 16 Dec).
+   */
+  async removeThread(
+    threadId: string,
+    user: { userId: string; role: Role },
+  ): Promise<{ removedFor: 'everyone' | 'me' }> {
+    const participant = await this.messagingRepository.isParticipant(threadId, user.userId);
+    if (!participant) {
+      throw new ForbiddenException('You are not a participant in this thread');
+    }
+    const forEveryone: Role[] = [Role.TEACHER, Role.ORG_ADMIN, Role.SUPER_ADMIN];
+    if (forEveryone.includes(user.role)) {
+      await this.messagingRepository.deleteThread(threadId);
+      return { removedFor: 'everyone' };
+    }
+    await this.messagingRepository.hideThread(threadId, user.userId);
+    return { removedFor: 'me' };
+  }
+
   async getMessages(
     threadId: string,
     requestingUserId: string,

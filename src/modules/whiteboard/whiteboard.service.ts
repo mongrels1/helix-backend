@@ -424,6 +424,8 @@ export class WhiteboardService implements OnModuleInit, OnModuleDestroy {
         });
       }
       await this.prisma.message.create({ data: { threadId: thread.id, senderId: tutorId, content } });
+      // A student who removed this conversation gets it back with the new invite.
+      await this.prisma.threadParticipant.updateMany({ where: { threadId: thread.id, hiddenAt: { not: null } }, data: { hiddenAt: null } });
     }
     return { sent: permitted.length };
   }

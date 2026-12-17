@@ -57,6 +57,23 @@ export class NotificationsRepository {
     });
   }
 
+  /** "Clear read" / "Clear all": soft-delete this person's alerts. */
+  async softDeleteForUser(userId: string, onlyRead: boolean): Promise<number> {
+    const res = await this.prisma.notification.updateMany({
+      where: { userId, deletedAt: null, ...(onlyRead ? { status: 'READ' as const } : {}) },
+      data: { deletedAt: new Date() },
+    });
+    return res.count;
+  }
+
+  /** Read alerts older than `days` go away by themselves so the list doesn't pile up. */
+  async softDeleteOldRead(userId: string, days: number): Promise<void> {
+    await this.prisma.notification.updateMany({
+      where: { userId, deletedAt: null, status: 'READ', createdAt: { lt: new Date(Date.now() - days * 86_400_000) } },
+      data: { deletedAt: new Date() },
+    });
+  }
+
   async getUnreadCount(userId: string): Promise<number> {
     return this.prisma.notification.count({
       where: { userId, status: 'UNREAD', deletedAt: null },

@@ -47,6 +47,8 @@ export class NotificationsService {
   }> {
     const normalizedPage = Math.max(page, 1);
     const normalizedLimit = Math.min(Math.max(limit, 1), 100);
+    // Read alerts older than 30 days clean themselves up (John, 16 Dec).
+    await this.notificationsRepository.softDeleteOldRead(userId, 30);
     const [notifications, total] =
       await this.notificationsRepository.findByUser(
         userId,
@@ -74,6 +76,10 @@ export class NotificationsService {
   async remove(id: string, requestingUserId: string): Promise<void> {
     await this.getOwnedNotification(id, requestingUserId);
     await this.notificationsRepository.softDelete(id);
+  }
+
+  async removeMany(userId: string, onlyRead: boolean): Promise<number> {
+    return this.notificationsRepository.softDeleteForUser(userId, onlyRead);
   }
 
   async getMyPreferences(userId: string): Promise<NotificationPreference> {
